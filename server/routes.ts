@@ -19,9 +19,11 @@ import {
   encryptKycPayload,
   hashPassword,
   randomToken,
+  signBuyerSessionToken,
   signMessageThreadToken,
   signOrderTrackingToken,
   signSessionToken,
+  verifyBuyerSessionToken,
   verifyMessageThreadToken,
   verifyOrderTrackingToken,
   verifyPassword,
@@ -1809,6 +1811,195 @@ export async function createApiRouter(): Promise<Router> {
       sent: true,
       message: 'Si des commandes sont associées à cette adresse électronique, leurs liens de suivi viennent d’être envoyés.',
     });
+  });
+
+  // =========================================================================
+  // GUEST BUYER SPACE — « Mes achats » par code email (EXF-411, sans compte)
+  // =========================================================================
+
+  function getBuyerEmailFromReq(req: Request): string | null {
+    const header = req.headers.authorization;
+    if (!header || !header.startsWith('Bearer ')) return null;
+    return verifyBuyerSessionToken(header.slice('Bearer '.length).trim());
+  }
+
+  // Demande d'un code à 6 chiffres envoyé par email (valable 10 min, 5 tentatives max)
+  router.post('/buyer/request-code', rateLimit(5, 60_000), async (req, res) => {
+    try {
+      const { email } = req.body as { email?: string };
+      const clean = email?.trim().toLowerCase();
+      if (!clean || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+        return res.status(400).json({ error: 'Adresse électronique invalide.' });
+      }
+      const code = String(crypto.randomInt(100000, 999999));
+      const codeHash = crypto.createHash('sha256').update(code).digest('hex');
+      const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+      await db.prepare('DELETE FROM buyer_access_codes WHERE email = ?').run(clean);
+      await db
+        .prepare(
+          'INSERT INTO buyer_access_codes (id, email, code_hash, attempts, expires_at, created_at) VALUES (?, ?, ?, 0, ?, ?)'
+        )
+        .run(`bac-${crypto.randomUUID().slice(0, 12)}`, clean, codeHash, expiresAt, new Date().toISOString());
+      await queueTransactionalEmail({
+        toEmail: clean,
+        subject: 'SIMCOVA — Votre code d’accès « Mes achats »',
+        bodyText: `Votre code d'accès est : ${code}\n\nCe code est valable 10 minutes et permet de consulter l'historique de vos achats SIMCOVA.\nNe partagez jamais ce code : il donne accès à vos commandes.`,
+      });
+      res.json({ sent: true, expiresAt, ...(exposeDemoTokens() ? { devCode: code } : {}) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erreur lors de la demande de code.' });
+    }
+  });
+
+  // Vérification du code → jeton de session acheteur (30 jours)
+  router.post('/buyer/verify-code', rateLimit(10, 60_000), async (req, res) => {
+    try {
+      const { email, code } = req.body as { email?: string; code?: string };
+      const clean = email?.trim().toLowerCase();
+      const cleanCode = code?.trim();
+      if (!clean || !cleanCode) {
+        return res.status(400).json({ error: 'Adresse électronique et code requis.' });
+      }
+      const row = (await db
+        .prepare('SELECT * FROM buyer_access_codes WHERE email = ? ORDER BY created_at DESC LIMIT 1')
+        .get(clean)) as Record<string, unknown> | undefined;
+      if (!row) {
+        return res.status(401).json({ error: 'Aucun code actif pour cette adresse. Demandez un nouveau code.' });
+      }
+      if (Date.now() > Date.parse(String(row.expires_at))) {
+        await db.prepare('DELETE FROM buyer_access_codes WHERE id = ?').run(String(row.id));
+        return res.status(401).json({ error: 'Code expiré. Demandez un nouveau code.' });
+      }
+      if (Number(row.attempts) >= 5) {
+        await db.prepare('DELETE FROM buyer_access_codes WHERE id = ?').run(String(row.id));
+        return res.status(401).json({ error: 'Trop de tentatives. Demandez un nouveau code.' });
+      }
+      const hash = crypto.createHash('sha256').update(cleanCode).digest('hex');
+      if (hash !== String(row.code_hash)) {
+        await db.prepare('UPDATE buyer_access_codes SET attempts = attempts + 1 WHERE id = ?').run(String(row.id));
+        const left = Math.max(0, 4 - Number(row.attempts));
+        return res.status(401).json({ error: `Code incorrect. ${left} tentative(s) restante(s).` });
+      }
+      await db.prepare('UPDATE buyer_access_codes SET used_at = ? WHERE id = ?').run(new Date().toISOString(), String(row.id));
+      res.json({ token: signBuyerSessionToken(clean), email: clean, expiresInDays: 30 });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erreur lors de la vérification.' });
+    }
+  });
+
+  // Vue d'ensemble : historique complet + vendeurs fréquentés (session acheteur requise)
+  router.get('/buyer/overview', async (req, res) => {
+    try {
+      const email = getBuyerEmailFromReq(req);
+      if (!email) {
+        return res.status(401).json({ error: 'Session acheteur invalide ou expirée. Reconnectez-vous par code email.' });
+      }
+      const rows = (await db
+        .prepare('SELECT * FROM orders WHERE LOWER(buyer_email) = ? ORDER BY created_at DESC LIMIT 50')
+        .all(email)) as Array<Record<string, unknown>>;
+
+      const orders = [];
+      const vendorAgg = new Map<
+        string,
+        { shopName: string; shopSlug: string; city: string | null; ordersCount: number; spentTTC: number; lastAt: string }
+      >();
+      let paidCount = 0;
+      let totalSpentTTC = 0;
+
+      for (const o of rows) {
+        const oid = String(o.id);
+        const items = (await db
+          .prepare(
+            `SELECT oi.product_title, oi.variant_label, oi.quantity, oi.unit_price, oi.item_status,
+              s.id AS shop_id, s.name AS shop_name, s.slug AS shop_slug, s.city AS shop_city
+         FROM order_items oi
+         LEFT JOIN shops s ON s.vendor_id = oi.vendor_id
+         WHERE oi.order_id = ?`
+          )
+          .all(oid)) as Array<Record<string, unknown>>;
+
+        const grandTotal = Number(o.total_amount) + Number(o.vat_amount ?? 0) - Number(o.discount_amount ?? 0);
+        const paid = String(o.payment_status) === 'paid';
+        if (paid) {
+          paidCount += 1;
+          totalSpentTTC += grandTotal;
+        }
+
+        const orderVendors: Array<{ name: string; slug: string }> = [];
+        for (const it of items) {
+          const slug = it.shop_slug ? String(it.shop_slug) : null;
+          if (slug && !orderVendors.some((v) => v.slug === slug)) {
+            orderVendors.push({ name: String(it.shop_name || ''), slug });
+          }
+          if (slug && paid) {
+            const agg = vendorAgg.get(slug) ?? {
+              shopName: String(it.shop_name || ''),
+              shopSlug: slug,
+              city: it.shop_city ? String(it.shop_city) : null,
+              ordersCount: 0,
+              spentTTC: 0,
+              lastAt: String(o.created_at),
+            };
+            agg.spentTTC += Number(it.unit_price) * Number(it.quantity);
+            vendorAgg.set(slug, agg);
+          }
+        }
+        // compteurs de commandes par vendeur (une seule fois par commande/vendeur)
+        for (const v of orderVendors) {
+          const agg = vendorAgg.get(v.slug);
+          if (agg) {
+            agg.ordersCount += 1;
+            if (String(o.created_at) > agg.lastAt) agg.lastAt = String(o.created_at);
+            if (agg.city === null) agg.city = null;
+          }
+        }
+
+        orders.push({
+          id: oid,
+          orderNumber: String(o.order_number),
+          createdAt: String(o.created_at),
+          paymentStatus: String(o.payment_status),
+          paymentMode: String(o.payment_mode || 'full'),
+          paymentMethod: String(o.payment_method),
+          subtotal: Number(o.subtotal),
+          deliveryTotal: Number(o.delivery_total),
+          vatAmount: Number(o.vat_amount ?? 0),
+          discountAmount: Number(o.discount_amount ?? 0),
+          promoCode: o.promo_code ? String(o.promo_code) : null,
+          grandTotal,
+          paidAmount: Number(o.paid_amount ?? 0),
+          balanceDue: Number(o.balance_due ?? 0),
+          hasCustomOffer: Boolean(o.has_custom_offer),
+          expiresAt: o.expires_at ? String(o.expires_at) : null,
+          trackingToken: signOrderTrackingToken(oid, Number(o.tracking_token_version)),
+          quoteThreadToken: o.quote_thread_id ? signMessageThreadToken(String(o.quote_thread_id), 1) : null,
+          vendors: orderVendors,
+          items: items.map((it) => ({
+            productTitle: String(it.product_title),
+            variantLabel: it.variant_label ? String(it.variant_label) : null,
+            quantity: Number(it.quantity),
+            unitPrice: Number(it.unit_price),
+            itemStatus: String(it.item_status),
+            shopName: it.shop_name ? String(it.shop_name) : null,
+          })),
+        });
+      }
+
+      const vendors = [...vendorAgg.values()].sort((a, b) => b.ordersCount - a.ordersCount || b.spentTTC - a.spentTTC);
+      res.json({
+        email,
+        stats: {
+          totalOrders: orders.length,
+          paidCount,
+          totalSpentTTC,
+          vendorsCount: vendors.length,
+        },
+        orders,
+        vendors,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erreur lors du chargement de l’historique.' });
+    }
   });
 
   // =========================================================================

@@ -9,6 +9,8 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'simcova-mailer-'));
 process.env.SIMCOVA_DB_PATH = path.join(tmpDir, 'mailer-test.db');
 delete process.env.SMTP_HOST;
 delete process.env.SMTP_FROM;
+// Isolation : ce test doit toujours tourner sur SQLite (jamais sur la base Neon partagée).
+delete process.env.DATABASE_URL;
 
 const { initDatabase, db, closeDatabase, queueTransactionalEmail } = await import('./db.ts');
 const { flushOutbox, isSmtpConfigured, setSmtpTransporterForTests } = await import('./mailer.ts');

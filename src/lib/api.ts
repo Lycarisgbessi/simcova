@@ -31,6 +31,7 @@ import type {
   AdminTransactionsResponse,
   AdminVendorDetail,
 } from '../shared/adminTypes';
+import type { BuyerOverview } from '../shared/buyerTypes';
 
 // Auth token kept in JS memory and mirrored into sessionStorage so a page refresh
 // keeps the Pro session alive (cleared when the tab closes, never in localStorage).
@@ -69,7 +70,8 @@ async function request<T>(url: string, options: RequestInit = {}, timeoutMs = DE
     ...(options.body ? { 'Content-Type': 'application/json' } : {}),
     ...(options.headers as Record<string, string> | undefined),
   };
-  if (authToken) {
+  // L'Authorization explicite (session acheteur) prime sur le jeton Pro éventuel.
+  if (authToken && !headers['Authorization']) {
     headers['Authorization'] = `Bearer ${authToken}`;
   }
   const controller = new AbortController();
@@ -564,6 +566,22 @@ export const api = {
   },
   adminOrderDetail: (orderId: string) =>
     request<AdminOrderDetail>(`/api/admin/orders/${encodeURIComponent(orderId)}`),
+
+  // Espace « Mes achats » acheteur sans compte (EXF-411) — code magic email
+  requestBuyerCode: (email: string) =>
+    request<{ sent: boolean; expiresAt: string; devCode?: string }>('/api/buyer/request-code', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+  verifyBuyerCode: (email: string, code: string) =>
+    request<{ token: string; email: string; expiresInDays: number }>('/api/buyer/verify-code', {
+      method: 'POST',
+      body: JSON.stringify({ email, code }),
+    }),
+  buyerOverview: (buyerToken: string) =>
+    request<BuyerOverview>('/api/buyer/overview', {
+      headers: { Authorization: `Bearer ${buyerToken}` },
+    }),
 
   // Admin catalog, vendor 360°, promos, system & campaigns (SPEC-ADMIN Phase 2/3)
   adminProducts: (params: { status?: string; vendorId?: string; q?: string } = {}) => {

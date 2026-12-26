@@ -1,8 +1,8 @@
 import React from 'react';
 import { motion } from 'motion/react';
-import { ShoppingBag, Store, PackageSearch, Briefcase, LayoutGrid } from 'lucide-react';
+import { ShoppingBag, Store, PackageSearch, Briefcase, LayoutGrid, Receipt } from 'lucide-react';
 
-export type ActiveRoute = 'catalog' | 'shops' | 'shop-detail' | 'tracking' | 'pro' | 'thread';
+export type ActiveRoute = 'catalog' | 'shops' | 'shop-detail' | 'tracking' | 'pro' | 'thread' | 'purchases';
 
 interface HeaderProps {
   activeRoute: ActiveRoute;
@@ -20,6 +20,7 @@ export const Header: React.FC<HeaderProps> = ({
   const navItems: Array<{ id: ActiveRoute; label: string }> = [
     { id: 'catalog', label: 'Parc Matériel' },
     { id: 'shops', label: 'Concessionnaires' },
+    { id: 'purchases', label: 'Mes achats' },
     { id: 'tracking', label: 'Suivi commande' },
     { id: 'pro', label: 'Espace Pro' },
   ];
@@ -96,13 +97,14 @@ export const Header: React.FC<HeaderProps> = ({
               icon: Store,
               active: activeRoute === 'shops' || activeRoute === 'shop-detail',
             },
+            { id: 'purchases', label: 'Achats', icon: Receipt, active: activeRoute === 'purchases' },
             {
               id: 'tracking',
               label: 'Suivi',
               icon: PackageSearch,
               active: activeRoute === 'tracking' || activeRoute === 'thread',
             },
-            { id: 'pro', label: 'Espace Pro', icon: Briefcase, active: activeRoute === 'pro' },
+            { id: 'pro', label: 'Pro', icon: Briefcase, active: activeRoute === 'pro' },
           ] as const
         ).map((item) => {
           const Icon = item.icon;

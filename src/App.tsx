@@ -21,6 +21,7 @@ import { ShopPageView } from './components/ShopPageView';
 import { CartCheckoutDrawer } from './components/CartCheckoutDrawer';
 import { OrderTrackingView } from './components/OrderTrackingView';
 import { ProPortalView } from './components/ProPortalView';
+import { PurchasesView } from './components/PurchasesView';
 import { ConsentBanner, OfflineIndicator } from './components/PWAControls';
 import { ToastContainer, type ToastMessage } from './components/ToastSystem';
 
@@ -303,6 +304,8 @@ export default function App() {
         } else if (resetPass || espace === 'pro') {
           if (resetPass) setResetToken(resetPass);
           setRoute('pro');
+        } else if (params.get('achats') !== null) {
+          setRoute('purchases');
         } else if (boutique) {
           setSelectedShopSlug(boutique);
           setRoute('shop-detail');
@@ -388,6 +391,8 @@ export default function App() {
       params.set('boutique', selectedShopSlug);
     } else if (route === 'pro') {
       params.set('espace', 'pro');
+    } else if (route === 'purchases') {
+      params.set('achats', '1');
     } else if (route === 'tracking' && trackingToken) {
       params.set('suivi', trackingToken);
     } else if (route === 'thread' && threadToken) {
@@ -685,6 +690,23 @@ export default function App() {
               onRefreshBootstrap={() => {
                 loadBootstrap();
                 loadCatalog();
+              }}
+              onToast={addToast}
+            />
+          )}
+
+          {route === 'purchases' && (
+            <PurchasesView
+              currency={settings.currency}
+              onOpenTracking={(tok) => {
+                setTrackingToken(tok);
+                setRoute('tracking');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onOpenShop={(slug) => {
+                setSelectedShopSlug(slug);
+                setRoute('shop-detail');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
               onToast={addToast}
             />

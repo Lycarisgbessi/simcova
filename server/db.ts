@@ -319,6 +319,18 @@ CREATE TABLE IF NOT EXISTS media_files (
   data_base64 TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS buyer_access_codes (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_buyer_codes_email ON buyer_access_codes(email);
 `;
 
 // ---------------------------------------------------------------------------

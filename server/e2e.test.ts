@@ -12,6 +12,9 @@ process.env.SIMCOVA_DB_PATH = dbFilePath;
 process.env.SIMCOVA_TOKEN_SECRET = 'test-jwt-secret-e2e-12345';
 process.env.SIMCOVA_KYC_ENCRYPTION_KEY = 'test-kyc-secret-e2e-67890';
 process.env.JUMIA_AFRICA_WEBHOOK_SECRET = 'test-jumia-webhook-secret';
+// Les tests e2e créent/mutent des données : isolation forcée sur SQLite.
+// (La conformité PostgreSQL/Neon est couverte par server/neon.smoke.test.ts.)
+delete process.env.DATABASE_URL;
 
 const { initDatabase, closeDatabase } = await import('./db.ts');
 const { createApiRouter } = await import('./routes.ts');
@@ -1047,4 +1050,111 @@ test('Admin Phase 2/3: promo codes end-to-end, catalog admin, vendor 360°, syst
   const vendorLogin = await apiJson<{ token: string }>('/auth/login', { method: 'POST', body: { email: 'koffi@atelier.ci', password: 'VendorNew2026!' } });
   const forbidden = await apiJson('/admin/system', { token: vendorLogin.data.token });
   assert.equal(forbidden.status, 403);
+});
+
+test('Guest Buyer Space (EXF-411): magic-code access to order history & frequented vendors', async () => {
+  // Saliou : commande devis sur mesure payée (acompte + solde) chez Atelier Lagune
+  const buyerEmail = 'saliou@example.com';
+
+  // 1. Email invalide rejeté
+  const badEmail = await apiJson('/buyer/request-code', { method: 'POST', body: { email: 'pas-un-email' } });
+  assert.equal(badEmail.status, 400);
+
+  // 2. Demande de code → devCode renvoyé hors production (email outbox en parallèle)
+  const req = await apiJson<{ sent: boolean; devCode?: string; expiresAt: string }>('/buyer/request-code', {
+    method: 'POST',
+    body: { email: buyerEmail },
+  });
+  assert.equal(req.status, 200);
+  assert.equal(req.data.sent, true);
+  assert.ok(req.data.devCode, 'devCode exposé hors production');
+  assert.match(req.data.devCode || '', /^\d{6}$/);
+
+  // 3. Mauvais code : 5 tentatives → code invalidé
+  for (let i = 0; i < 5; i++) {
+    const wrong = await apiJson('/buyer/verify-code', {
+      method: 'POST',
+      body: { email: buyerEmail, code: '000000' },
+    });
+    assert.equal(wrong.status, 401);
+  }
+  const dead = await apiJson('/buyer/verify-code', {
+    method: 'POST',
+    body: { email: buyerEmail, code: req.data.devCode },
+  });
+  assert.equal(dead.status, 401, 'code invalidé après 5 échecs');
+
+  // 4. Nouveau code (casse email indifférente) → vérification → jeton acheteur
+  const req2 = await apiJson<{ devCode?: string }>('/buyer/request-code', {
+    method: 'POST',
+    body: { email: buyerEmail.toUpperCase() },
+  });
+  assert.equal(req2.status, 200);
+  const verify = await apiJson<{ token: string; email: string; expiresInDays: number }>('/buyer/verify-code', {
+    method: 'POST',
+    body: { email: buyerEmail, code: req2.data.devCode },
+  });
+  assert.equal(verify.status, 200);
+  assert.equal(verify.data.email, buyerEmail);
+  assert.ok(verify.data.token);
+  assert.equal(verify.data.expiresInDays, 30);
+  const buyerToken = verify.data.token;
+
+  // 5. Overview : historique complet + vendeurs fréquentés
+  const overview = await apiJson<{
+    email: string;
+    stats: { totalOrders: number; paidCount: number; totalSpentTTC: number; vendorsCount: number };
+    orders: Array<{
+      orderNumber: string;
+      grandTotal: number;
+      paymentStatus: string;
+      trackingToken: string;
+      vendors: Array<{ name: string; slug: string }>;
+      items: Array<{ productTitle: string }>;
+    }>;
+    vendors: Array<{ shopName: string; shopSlug: string; ordersCount: number }>;
+  }>('/buyer/overview', { token: buyerToken });
+  assert.equal(overview.status, 200);
+  assert.equal(overview.data.email, buyerEmail);
+  assert.ok(overview.data.stats.totalOrders >= 1, `${overview.data.stats.totalOrders} commandes visibles`);
+  assert.ok(overview.data.stats.paidCount >= 1, 'commande payée comptabilisée');
+  assert.ok(
+    overview.data.orders.every((o) => o.trackingToken && o.trackingToken.length > 20),
+    'jetons de suivi fraîchement signés'
+  );
+  const lagune = overview.data.vendors.find((v) => v.shopName === 'Atelier Lagune');
+  assert.ok(lagune, 'vendeur fréquenté (Atelier Lagune) présent');
+  assert.ok(lagune.ordersCount >= 1);
+  assert.ok(overview.data.stats.totalSpentTTC > 0);
+
+  // 6. Un jeton de suivi issu de l'overview fonctionne sur /orders/track
+  const track = await apiJson(`/orders/track/${encodeURIComponent(overview.data.orders[0].trackingToken)}`);
+  assert.equal(track.status, 200);
+
+  // 7. Overview sans jeton → 401 ; jeton vendor ≠ jeton acheteur → 401
+  const noAuth = await apiJson('/buyer/overview');
+  assert.equal(noAuth.status, 401);
+  // Un jeton vendor (typ session) ne donne pas accès à la session acheteur (typ buyer_session)
+  const adminLogin = await apiJson<{ token: string }>('/auth/login', {
+    method: 'POST',
+    body: { email: 'admin@simcova.africa', password: 'AdminPass2026!' },
+  });
+  const wrongKind = await apiJson('/buyer/overview', { token: adminLogin.data.token });
+  assert.equal(wrongKind.status, 401, 'un jeton session admin ne donne pas accès à la session acheteur');
+
+  // 8. Re-demande : ancien code invalidé, nouveau fonctionne
+  const req3 = await apiJson<{ devCode?: string }>('/buyer/request-code', {
+    method: 'POST',
+    body: { email: buyerEmail },
+  });
+  const stale = await apiJson('/buyer/verify-code', {
+    method: 'POST',
+    body: { email: buyerEmail, code: req2.data.devCode },
+  });
+  assert.equal(stale.status, 401, 'ancien code invalidé par la nouvelle demande');
+  const fresh = await apiJson<{ token: string }>('/buyer/verify-code', {
+    method: 'POST',
+    body: { email: buyerEmail, code: req3.data.devCode },
+  });
+  assert.equal(fresh.status, 200);
 });

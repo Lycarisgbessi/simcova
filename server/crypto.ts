@@ -109,7 +109,7 @@ export function randomToken(bytes = 24): string {
 }
 
 interface SignedPayload {
-  typ: 'session' | 'order_track' | 'msg_thread' | 'pwd_reset';
+  typ: 'session' | 'order_track' | 'msg_thread' | 'pwd_reset' | 'buyer_session';
   sub: string;
   role?: UserRole;
   ver?: number;
@@ -192,6 +192,23 @@ export function verifyMessageThreadToken(token: string): { threadId: string; ver
   const parsed = verifySignedPayload(token, 'msg_thread');
   if (!parsed || typeof parsed.ver !== 'number') return null;
   return { threadId: parsed.sub, version: parsed.ver };
+}
+
+/**
+ * Guest buyer session (« Mes achats ») — signed by email after magic-code verification.
+ * 30-day lifetime; no account required, only proof of mailbox ownership.
+ */
+export function signBuyerSessionToken(email: string): string {
+  return signPayload({
+    typ: 'buyer_session',
+    sub: email.toLowerCase(),
+    exp: Date.now() + 1000 * 60 * 60 * 24 * 30,
+  });
+}
+
+export function verifyBuyerSessionToken(token: string): string | null {
+  const parsed = verifySignedPayload(token, 'buyer_session');
+  return parsed ? parsed.sub.toLowerCase() : null;
 }
 
 /**
