@@ -15,3 +15,6 @@ tools/
 
 # Artefacts locaux AI Studio
 .aistudio/
+
+# État local du hook sécurité Mimosa
+.mimosa/
